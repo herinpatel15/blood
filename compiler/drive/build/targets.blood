@@ -318,6 +318,9 @@ pub fn qv2_link_refusal(kind: blood.drive_core.LinkKind, target: str, emit_heade
     if parsed_opt is .Some(pt) && blood.drive_core.link_is_apple_app(pt) && !blood.drive_core.link_is_archive(kind) {
         return .Some("Apple app targets build static archives only: pass --staticlib")
     }
+    if parsed_opt is .Some(pt) && pt.profile().is_freestanding() && !blood.drive_core.link_is_wasm(pt) {
+        return .Some("bare-metal targets cannot be linked by 'blood build' yet: pass --emit ir, then link as examples/cortex_m/README.md shows")
+    }
     if parsed_opt is .Some(pt) && blood.drive_core.link_is_wasm(pt)
         && kind is .Dylib | .HostExport
     {

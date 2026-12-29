@@ -423,7 +423,8 @@ pub fn target_setjmp_abi(t: LlvmTarget) -> TargetSetjmpAbi {
         | LlvmTarget.Aarch64Watchos
         | LlvmTarget.Aarch64WatchosSimulator
         | LlvmTarget.Wasm32Unknown
-        | LlvmTarget.Wasm32Wasi => {
+        | LlvmTarget.Wasm32Wasi
+        | LlvmTarget.ThumbV7emNone => {
             let nonlazy = target_uses_nonlazybind(t)
             let jmp_buf_bytes: u64 = if t is LlvmTarget.Aarch64Linux { 320 } else { 256 }
             TargetSetjmpAbi {
@@ -639,6 +640,9 @@ pub fn rt_sig(sym: str) -> Option<RtSig> {
 /// and Wasm stay plain `thread_local` (COFF has no initial-exec model, Wasm is single-threaded).
 pub fn rt_tls_model(mode: RtMode, target: LlvmTarget) -> str {
     if target_is_coff(target) || target_is_wasm(target) { return "thread_local" }
+    // A bare-metal image is one static program: thread-locals sit at a fixed offset from the
+    // thread pointer the startup code provides.
+    if target is .ThumbV7emNone { return "thread_local(localexec)" }
     match mode {
         RtMode.Program | RtMode.HostExport => "thread_local(initialexec)"
         RtMode.Library | RtMode.Shared | RtMode.Resident => "thread_local"

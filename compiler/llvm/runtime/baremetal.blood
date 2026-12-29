@@ -1,0 +1,137 @@
+/// Bare-metal Arm Cortex-M seams over `compiler/llvm/runtime/freestanding.blood`.
+///
+/// Supplies the heap page source (RAM between the linker symbols `__heap_base` and
+/// `__heap_limit`) and, for programs, the startup code the chip needs: the vector table, the reset
+/// handler, the thread-pointer read that runtime thread-locals use, and the 64-bit atomics Arm
+/// lacks. The linker script that defines the symbols is in `examples/cortex_m/link.ld`.
+namespace compiler;
+
+priv fn baremetal_rt_ir(rt: RtInput) -> str fails { BodyGap } {
+    let out = freestanding_rt_ir(rt, LlvmTarget.ThumbV7emNone, baremetal_page_source())?
+    if rt.mode is RtMode.Program {
+        push_cortex_m_startup(mut out)
+        push_cortex_m_atomics(mut out)
+        push_aeabi_memory(mut out)
+    }
+    out
+}
+
+/// A fixed heap: it never grows past `__heap_limit`, and RAM holds no known value at reset.
+priv fn baremetal_page_source() -> FreestandingPageSource {
+    FreestandingPageSource {
+        intrinsics: [],
+        global_decls: "@__heap_base = external hidden global i8\n@__heap_limit = external hidden global i8\n",
+        heap_base_sym: "@__heap_base",
+        grow_to_blocks: [
+            ("entry", ["%lim = ptrtoint ptr @__heap_limit to i32", "%lim64 = zext i32 %lim to i64", "%fits = icmp ule i64 %end64, %lim64", "br i1 %fits, label %ok, label %fail"]),
+            ("ok", ["ret i1 true"]),
+            ("fail", ["ret i1 false"]),
+        ],
+    }
+}
+
+/// Vector table (core exceptions only), reset and fault handlers, and `__aeabi_read_tp`.
+///
+/// `main` returning, and any fault (a Blood trap is a `udf`), report an exit status through Arm
+/// semihosting, which QEMU and debug probes answer. Without either, the chip halts.
+priv fn push_cortex_m_startup(mut out: str) {
+    out.push("\n@__stack_top = external hidden global i8\n")
+    for sym in ["__data_load", "__data_start", "__data_end", "__tdata_load", "__tdata_start", "__tdata_end", "__tbss_start", "__tbss_end", "__bss_start", "__bss_end"] {
+        out.push("@$sym = external hidden global i32\n")
+    }
+    out.push("declare i32 @main(i32, ptr, ptr)\n")
+    out.push("@__blood_no_args = private constant ptr null\n")
+    out.push("@__blood_vectors = constant [16 x ptr] [ptr @__stack_top, ptr @Reset_Handler")
+    for _ in 0..14u64 { out.push(", ptr @Fault_Handler") }
+    out.push("], section \".vectors\", align 4\n")
+    push_ir_fn(mut out, "define void @__blood_semihost_exit(i32 %code) noreturn #0", [
+        ("entry", ["%args = alloca [2 x i32], align 4", "store volatile i32 131110, ptr %args, align 4", "%p1 = getelementptr inbounds [2 x i32], ptr %args, i32 0, i32 1", "store volatile i32 %code, ptr %p1, align 4", "call void asm sideeffect \"mov r0, #0x20\\0Amov r1, $$0\\0Abkpt #0xab\", \"r,~{r0},~{r1},~{memory}\"(ptr %args)", "br label %halt"]),
+        ("halt", ["br label %halt"]),
+    ])
+    push_ir_fn(mut out, "define void @Reset_Handler() noreturn #0", [
+        ("entry", ["br label %data"]),
+        ("data", ["%d = phi ptr [ @__data_start, %entry ], [ %dn, %data_copy ]", "%s = phi ptr [ @__data_load, %entry ], [ %sn, %data_copy ]", "%dd = icmp uge ptr %d, @__data_end", "br i1 %dd, label %tls, label %data_copy"]),
+        ("data_copy", ["%w = load volatile i32, ptr %s, align 4", "store volatile i32 %w, ptr %d, align 4", "%dn = getelementptr i32, ptr %d, i32 1", "%sn = getelementptr i32, ptr %s, i32 1", "br label %data"]),
+        ("tls", ["%e = phi ptr [ @__tdata_start, %data ], [ %en, %tls_copy ]", "%f = phi ptr [ @__tdata_load, %data ], [ %fn, %tls_copy ]", "%ed = icmp uge ptr %e, @__tdata_end", "br i1 %ed, label %tbss, label %tls_copy"]),
+        ("tls_copy", ["%x = load volatile i32, ptr %f, align 4", "store volatile i32 %x, ptr %e, align 4", "%en = getelementptr i32, ptr %e, i32 1", "%fn = getelementptr i32, ptr %f, i32 1", "br label %tls"]),
+        ("tbss", ["%t = phi ptr [ @__tbss_start, %tls ], [ %tn, %tbss_zero ]", "%td = icmp uge ptr %t, @__tbss_end", "br i1 %td, label %bss, label %tbss_zero"]),
+        ("tbss_zero", ["store volatile i32 0, ptr %t, align 4", "%tn = getelementptr i32, ptr %t, i32 1", "br label %tbss"]),
+        ("bss", ["%b = phi ptr [ @__bss_start, %tbss ], [ %bn, %bss_zero ]", "%bd = icmp uge ptr %b, @__bss_end", "br i1 %bd, label %run, label %bss_zero"]),
+        ("bss_zero", ["store volatile i32 0, ptr %b, align 4", "%bn = getelementptr i32, ptr %b, i32 1", "br label %bss"]),
+        ("run", ["%code = call i32 @main(i32 0, ptr @__blood_no_args, ptr @__blood_no_args)", "call void @__blood_semihost_exit(i32 %code) noreturn", "unreachable"]),
+    ])
+    push_fault_handler(mut out)
+    out.push("define void @__aeabi_read_tp() naked nounwind {\nentry:\n  call void asm sideeffect \"movw r0, :lower16:__tls_tp\\0Amovt r0, :upper16:__tls_tp\\0Abx lr\", \"\"()\n  unreachable\n}\n")
+}
+
+/// The 64-bit `__atomic_*` libcalls: Cortex-M has no 64-bit atomic instruction, so each masks
+/// interrupts around the access. This is enough for one core only.
+priv fn push_cortex_m_atomics(mut out: str) {
+    push_ir_fn(mut out, "define private i32 @__blood_irq_off() #0", [
+        ("entry", ["%m = call i32 asm sideeffect \"mrs $$0, primask\\0Acpsid i\", \"=r,~{memory}\"()", "ret i32 %m"]),
+    ])
+    push_ir_fn(mut out, "define private void @__blood_irq_restore(i32 %m) #0", [
+        ("entry", ["call void asm sideeffect \"msr primask, $$0\", \"r,~{memory}\"(i32 %m)", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define i64 @__atomic_load_8(ptr %p, i32 %o) #0", [
+        ("entry", ["%m = call i32 @__blood_irq_off()", "%v = load volatile i64, ptr %p, align 8", "call void @__blood_irq_restore(i32 %m)", "ret i64 %v"]),
+    ])
+    push_ir_fn(mut out, "define void @__atomic_store_8(ptr %p, i64 %v, i32 %o) #0", [
+        ("entry", ["%m = call i32 @__blood_irq_off()", "store volatile i64 %v, ptr %p, align 8", "call void @__blood_irq_restore(i32 %m)", "ret void"]),
+    ])
+    for (name, op) in [("fetch_add", "add i64 %old, %v"), ("fetch_sub", "sub i64 %old, %v"), ("fetch_and", "and i64 %old, %v"), ("fetch_or", "or i64 %old, %v"), ("fetch_xor", "xor i64 %old, %v"), ("exchange", "or i64 %v, %v")] {
+        push_ir_fn(mut out, "define i64 @__atomic_${name}_8(ptr %p, i64 %v, i32 %o) #0", [
+            ("entry", ["%m = call i32 @__blood_irq_off()", "%old = load volatile i64, ptr %p, align 8", "%new = $op", "store volatile i64 %new, ptr %p, align 8", "call void @__blood_irq_restore(i32 %m)", "ret i64 %old"]),
+        ])
+    }
+    push_ir_fn(mut out, "define zeroext i1 @__atomic_compare_exchange_8(ptr %p, ptr %expected, i64 %desired, i32 %ok, i32 %no) #0", [
+        ("entry", ["%m = call i32 @__blood_irq_off()", "%old = load volatile i64, ptr %p, align 8", "%want = load i64, ptr %expected, align 8", "%eq = icmp eq i64 %old, %want", "br i1 %eq, label %swap, label %keep"]),
+        ("swap", ["store volatile i64 %desired, ptr %p, align 8", "br label %done"]),
+        ("keep", ["store i64 %old, ptr %expected, align 8", "br label %done"]),
+        ("done", ["call void @__blood_irq_restore(i32 %m)", "ret i1 %eq"]),
+    ])
+}
+
+/// The Arm EABI memory helpers LLVM calls in place of `memcpy`, `memmove` and `memset`; libgcc
+/// leaves them to the C library. The `4` and `8` forms only promise alignment, and
+/// `__aeabi_memset` takes its length before its byte.
+priv fn push_aeabi_memory(mut out: str) {
+    for align in ["", "4", "8"] {
+        for op in ["memcpy", "memmove"] {
+            push_ir_fn(mut out, "define void @__aeabi_${op}${align}(ptr %d, ptr %s, i32 %n) #0", [
+                ("entry", ["%r = call ptr @$op(ptr %d, ptr %s, i32 %n)", "ret void"]),
+            ])
+        }
+        push_ir_fn(mut out, "define void @__aeabi_memset${align}(ptr %d, i32 %n, i32 %c) #0", [
+            ("entry", ["%r = call ptr @memset(ptr %d, i32 %c, i32 %n)", "ret void"]),
+        ])
+        push_ir_fn(mut out, "define void @__aeabi_memclr${align}(ptr %d, i32 %n) #0", [
+            ("entry", ["%r = call ptr @memset(ptr %d, i32 0, i32 %n)", "ret void"]),
+        ])
+    }
+}
+
+/// Name the trap the runtime recorded on the semihosting console, then exit with status 101. A
+/// fault that recorded none (a bad address, say) prints `blood fault`.
+priv fn push_fault_handler(mut out: str) {
+    let names = trap_names()
+    let n = names.len()
+    let rows = ""
+    for i in 0..n {
+        if i > 0 { rows.push(", ") }
+        rows.push("ptr @.trap_str_${i + 1}")
+    }
+    out.push("@__blood_trap_name_rows = private constant [$n x ptr] [$rows]\n")
+    out.push("@.bm_trap = private constant [13 x i8] c\"blood trap: \\00\"\n")
+    out.push("@.bm_fault = private constant [13 x i8] c\"blood fault\\0A\\00\"\n")
+    out.push("@.bm_nl = private constant [2 x i8] c\"\\0A\\00\"\n")
+    push_ir_fn(mut out, "define private void @__blood_semihost_print(ptr %s) #0", [
+        ("entry", ["call void asm sideeffect \"mov r0, #4\\0Amov r1, $$0\\0Abkpt #0xab\", \"r,~{r0},~{r1},~{memory}\"(ptr %s)", "ret void"]),
+    ])
+    push_ir_fn(mut out, "define void @Fault_Handler() noreturn #0", [
+        ("entry", ["%kind = load volatile i32, ptr @__blood_last_trap, align 4", "%i = sub i32 %kind, 1", "%known = icmp ult i32 %i, $n", "br i1 %known, label %trap, label %fault"]),
+        ("trap", ["%slot = getelementptr inbounds [$n x ptr], ptr @__blood_trap_name_rows, i32 0, i32 %i", "%name = load ptr, ptr %slot, align 4", "call void @__blood_semihost_print(ptr @.bm_trap)", "call void @__blood_semihost_print(ptr %name)", "call void @__blood_semihost_print(ptr @.bm_nl)", "br label %exit"]),
+        ("fault", ["call void @__blood_semihost_print(ptr @.bm_fault)", "br label %exit"]),
+        ("exit", ["call void @__blood_semihost_exit(i32 101) noreturn", "unreachable"]),
+    ])
+}

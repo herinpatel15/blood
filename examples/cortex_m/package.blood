@@ -1,0 +1,7 @@
+/// Bare-metal Cortex-M4 demo for QEMU's `mps2-an386` board; see `README.md`.
+Package {
+    name: "cortex-m-hello"
+    src: "."
+    entry: "hello.main"
+    ffi: Ffi {}
+}

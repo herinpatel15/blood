@@ -1,0 +1,25 @@
+namespace hello
+
+/// UART0 of the MPS2 board.
+priv const UART_DATA: u64 = 0x4000_4000
+priv const UART_CTRL: u64 = 0x4000_4008
+
+priv fn print(text: str) needs { std.Unsafe } {
+    for i in 0..text.len() {
+        std.ffi.mmio_write32(UART_DATA, text.byte(i).to_u32())
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        std.ffi.mmio_write32(UART_CTRL, 1)
+        print("hello from Blood on Cortex-M4\n")
+        let squares: Vec<u64> = Vec.new()
+        for i in 1u64..11u64 { squares.push(i * i) }
+        let sum = 0u64
+        for x in squares { sum += x }
+        let average = sum / squares.len()
+        print("sum of squares 1..10 = $sum, average $average\n")
+    }
+    0
+}

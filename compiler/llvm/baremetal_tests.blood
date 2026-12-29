@@ -1,0 +1,40 @@
+/// The bare-metal Cortex-M4 runtime (`compiler/llvm/runtime/baremetal.blood`): what it defines,
+/// and that real `clang` accepts it.
+namespace compiler;
+
+priv fn baremetal_rt_input(mode: RtMode) -> RtInput {
+    RtInput { target: "thumbv7em-none-eabi", arena_capacity_bytes: 65536, unchecked_bounds: false, mode }
+}
+
+test "cortex-m4 spellings name the bare-metal thumb target" {
+    for name in ["cortex-m4", "thumbv7em-none-eabi"] {
+        assert target_from_name_or_triple(name) is .Some(spec) && spec.llvm_target() == LlvmTarget.ThumbV7emNone
+    }
+    let p = target_profile(.ThumbV7emNone)
+    assert p.is_freestanding() && !p.is_wasm()
+    assert target_ptr_width(.ThumbV7emNone) is PtrWidth.B32
+}
+
+test "a cortex-m4 program runtime carries startup, atomics and looping memory helpers" {
+    let ir = baremetal_rt_ir(baremetal_rt_input(RtMode.Program))?
+    for def in ["@__blood_vectors = constant", "define void @Reset_Handler()", "define void @Fault_Handler()", "define void @__aeabi_read_tp()", "define i64 @__atomic_fetch_add_8(", "define void @__aeabi_memcpy8("] {
+        assert ir.contains(def)
+    }
+    // An intrinsic here would lower to the very function it sits in.
+    assert !ir.contains("call void @llvm.memcpy.p0.p0.i32(ptr %dst")
+    assert !ir.contains("call void @llvm.memset.p0.i32(ptr %dst")
+    let lib = baremetal_rt_ir(baremetal_rt_input(RtMode.Library))?
+    assert !lib.contains("@Reset_Handler")
+}
+
+test "clang assembles the cortex-m4 runtime" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemEnv } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let td = std.r#test.TempDir.with_prefix("blood-baremetal")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        shard_test_write("$dir/rt.ll", baremetal_rt_ir(baremetal_rt_input(RtMode.Program))?)?
+        wasm_run_checked(cc, ["--target=thumbv7em-none-eabi", "-mcpu=cortex-m4", "-x", "ir", "-O3", "-Werror", "-Wno-override-module", "-c", "$dir/rt.ll", "-o", "$dir/rt.o"])?
+    }
+}

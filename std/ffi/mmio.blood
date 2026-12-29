@@ -1,0 +1,15 @@
+/// Memory-mapped device registers: one volatile access of exactly the named width, which the
+/// compiler never drops, repeats or merges.
+///
+/// Every access needs `needs { std.Unsafe }`: Blood cannot check that a device sits at the
+/// address, or that writing it is safe.
+namespace std.ffi;
+
+priv fn mmio_load32(addr: u64) -> u32 = @intrinsic("volatile_load_at")
+priv fn mmio_store32(addr: u64, value: u32) = @intrinsic("volatile_store_at")
+
+/// Read the 32-bit register at `addr`.
+pub fn mmio_read32(addr: u64) -> u32 needs { std.Unsafe } { mmio_load32(addr) }
+
+/// Write `value` to the 32-bit register at `addr`.
+pub fn mmio_write32(addr: u64, value: u32) needs { std.Unsafe } { mmio_store32(addr, value) }
